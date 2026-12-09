@@ -1,4 +1,8 @@
-streamlit
-matplotlib
+streamlit>=1.30
+requests
 numpy
+matplotlib
 streamlit-geolocation
+folium
+streamlit-folium
+ 
