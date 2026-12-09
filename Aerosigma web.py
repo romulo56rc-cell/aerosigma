@@ -38,6 +38,10 @@ except Exception:
 PASTA = Path(__file__).parent
 NOMES_CAPA = ["capa.png", "capa.jpg", "capa.jpeg", "capa.webp"]
 
+# Aparência (troque True/False para ligar ou desligar)
+FUNDO_COM_FOTO = True   # usa a foto da capa como fundo da página (desfocada, para o texto continuar legível)
+CAPA_NO_TOPO = True     # mostra a foto também nítida, no topo da página
+
 # Posição de exemplo (só para o mapa não começar vazio)
 LAT_EXEMPLO, LON_EXEMPLO = -25.378215, -49.214915
 
@@ -496,18 +500,67 @@ def mostrar_imagem(img, **kw):
         st.image(img, use_column_width=True, **kw)
 
 
-def mostrar_capa():
+MIMES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
+
+
+def achar_capa():
     for nome in NOMES_CAPA:
         p = PASTA / nome
         if p.exists():
-            mime = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}[p.suffix.lower()]
-            b64 = base64.b64encode(p.read_bytes()).decode()
-            st.markdown(
-                f'<div style="text-align:center;margin-bottom:14px">'
-                f'<img src="data:{mime};base64,{b64}" '
-                f'style="width:100%;max-width:440px;border-radius:14px;box-shadow:0 4px 14px rgba(0,0,0,.25)"></div>',
-                unsafe_allow_html=True)
-            return
+            return p
+    return None
+
+
+_cache = getattr(st, "cache_data", None) or (lambda **kw: (lambda f: f))
+
+
+@_cache(show_spinner=False)
+def fundo_base64(caminho, assinatura_arquivo):
+    """Foto desfocada e escurecida, em JPEG leve, para usar de fundo. Se der qualquer erro, usa a foto original."""
+    try:
+        from PIL import Image, ImageEnhance, ImageFilter
+        img = Image.open(caminho).convert("RGB")
+        escala = 1400.0 / max(img.size)
+        img = img.resize((max(1, int(img.width * escala)), max(1, int(img.height * escala))), Image.LANCZOS)
+        img = img.filter(ImageFilter.GaussianBlur(radius=10))
+        img = ImageEnhance.Brightness(img).enhance(0.55)
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=72)
+        return base64.b64encode(buf.getvalue()).decode(), "image/jpeg"
+    except Exception:
+        p = Path(caminho)
+        return base64.b64encode(p.read_bytes()).decode(), MIMES.get(p.suffix.lower(), "image/png")
+
+
+def css_fundo(b64, mime):
+    return f"""<style>
+.stApp {{ background-image: url("data:{mime};base64,{b64}") !important; background-size: cover !important;
+         background-position: center !important; background-attachment: fixed !important; }}
+[data-testid="stHeader"] {{ background: transparent !important; }}
+.block-container {{ background: rgba(255,255,255,0.90); border-radius: 18px;
+                   padding: 2rem 1.5rem 3rem 1.5rem !important; margin-top: 1rem; margin-bottom: 1rem; }}
+@media (prefers-color-scheme: dark) {{ .block-container {{ background: rgba(14,17,23,0.88); }} }}
+</style>"""
+
+
+def aplicar_fundo():
+    p = achar_capa()
+    if FUNDO_COM_FOTO and p:
+        b64, mime = fundo_base64(str(p), (p.stat().st_mtime_ns, p.stat().st_size))
+        st.markdown(css_fundo(b64, mime), unsafe_allow_html=True)
+
+
+def mostrar_capa():
+    p = achar_capa() if CAPA_NO_TOPO else None
+    if not p:
+        return
+    mime = MIMES[p.suffix.lower()]
+    b64 = base64.b64encode(p.read_bytes()).decode()
+    st.markdown(
+        f'<div style="text-align:center;margin-bottom:14px">'
+        f'<img src="data:{mime};base64,{b64}" '
+        f'style="width:100%;max-width:440px;border-radius:14px;box-shadow:0 4px 14px rgba(0,0,0,.25)"></div>',
+        unsafe_allow_html=True)
 
 
 def mapa_confirmacao(lat, lon, tlof, rumo):
@@ -543,6 +596,7 @@ def main():
     iniciar_estado()
     aplicar_pendencia()
 
+    aplicar_fundo()
     mostrar_capa()
     st.title("🚁 AEROSIGMA")
     st.subheader("Gerador de Heliponto")
