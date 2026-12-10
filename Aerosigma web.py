@@ -1,19 +1,29 @@
 # -*- coding: utf-8 -*-
 """
-AEROSIGMA Web - gerador de heliponto.
-Gera a planta técnica (PDF) e o arquivo KML para o Google Earth, em poucos passos.
+AEROSIGMA Web - gerador de heliponto
+====================================
+Gera a planta técnica (PDF) e o arquivo KML (Google Earth) de um heliponto.
 
-Arquivos desta pasta:
-  app.py            -> este programa
-  capa.png          -> foto da capa da página (troque o arquivo para mudar a foto)
-  requirements.txt  -> pacotes necessários
+Organização deste arquivo
+    1. Configuração e constantes
+    2. Modelos de dados (Parametros, Arquivos)
+    3. Utilidades (coordenadas, nomes, altitude)
+    4. Geometria do heliponto
+    5. Exportação: KML e planta técnica (PDF/PNG)
+    6. Serviço de geração
+    7. Interface (Streamlit)
+
+Arquivos na mesma pasta:  app.py | capa.png | requirements.txt
 """
 import base64
 import io
+import logging
 import math
 import re
 import zipfile
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Dict, List, Optional, Tuple
 from xml.sax.saxutils import escape as xml_escape
 
 import numpy as np
@@ -26,63 +36,131 @@ import matplotlib.patches as patches
 # Pacotes opcionais: se faltarem, o app continua funcionando sem essa parte.
 try:
     from streamlit_geolocation import streamlit_geolocation
-except Exception:
+except Exception:  # pragma: no cover
     streamlit_geolocation = None
 try:
     import folium
     from streamlit_folium import st_folium
-except Exception:
+except Exception:  # pragma: no cover
     folium = None
     st_folium = None
 
-PASTA = Path(__file__).parent
-NOMES_CAPA = ["capa.png", "capa.jpg", "capa.jpeg", "capa.webp"]
+
+# ======================================================================
+# 1. CONFIGURAÇÃO E CONSTANTES
+# ======================================================================
+VERSAO = "2.1"
+logger = logging.getLogger("aerosigma")
 
 # Aparência (troque True/False para ligar ou desligar)
-FUNDO_COM_FOTO = True   # usa a foto da capa como fundo da página (desfocada, para o texto continuar legível)
-CAPA_NO_TOPO = True     # mostra a foto também nítida, no topo da página
+FUNDO_COM_FOTO = True    # foto da capa como fundo da página (desfocada)
+CAPA_NO_TOPO = True      # foto nítida no topo da página
 
-# Posição de exemplo (só para o mapa não começar vazio)
-LAT_EXEMPLO, LON_EXEMPLO = -25.378215, -49.214915
+PASTA = Path(__file__).parent
+NOMES_CAPA = ["capa.png", "capa.jpg", "capa.jpeg", "capa.webp"]
+MIMES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
 
-OPCOES_PESO = {
+# Geodésia
+RAIO_TERRA_M = 6_378_137.0
+METROS_POR_GRAU = 111_000.0          # aproximação usada nos quadrados da TLOF e do FATO
+
+# Regras do projeto
+FATOR_FATO = 1.25                    # FATO = 125% da TLOF
+DECLINACAO_MAGNETICA_GRAUS = -21.5   # estimativa (WMM, Brasil); negativa = Oeste
+TLOF_MIN_M, TLOF_MAX_M, TLOF_PADRAO_M = 10, 30, 20
+TAMANHOS_TLOF_M: List[int] = list(range(TLOF_MIN_M, TLOF_MAX_M + 1))   # 10, 11, 12 ... 30
+TLOF_REFERENCIA_DESENHO_M = 20.0     # tamanho para o qual as marcações da planta foram desenhadas
+
+OPCOES_PESO: Dict[str, float] = {
     "3 toneladas (3.000 kg)": 3000.0,
     "5 toneladas (5.000 kg)": 5000.0,
     "8 toneladas (8.000 kg)": 8000.0,
     "12 toneladas (12.000 kg)": 12000.0,
 }
-OPCOES_TAMANHO = {
-    "15 metros (15 m)": 15.0,
-    "20 metros (20 m)": 20.0,
-    "25 metros (25 m)": 25.0,
-    "30 metros (30 m)": 30.0,
-}
-REF_SOLO = "Acima do chão (recomendado)"
-REF_MSL = "Altitude absoluta (nível do mar)"
+PESO_PADRAO_KG = 5000.0
+
+# Cone (superfície) de aproximação
+CONE_COMPRIMENTO_M = 1200.0
+CONE_INCLINACAO = 8.0                # 8:1 (horizontal : vertical)
+CONE_ABERTURA_GRAUS = 15.0
+CONE_LARGURA_INICIAL_M = 15.0        # meia-largura na cabeceira
+CONE_SECOES = 10
+
+# Referência de altura no KML
+REF_SOLO = "solo"
+REF_MSL = "msl"
+ROTULO_REFERENCIA = {REF_SOLO: "Acima do chão (recomendado)", REF_MSL: "Altitude absoluta (nível do mar)"}
+
+# Posição de exemplo (só para o mapa não começar vazio)
+LAT_EXEMPLO, LON_EXEMPLO = -25.378215, -49.214915
+
+Ponto3D = Tuple[float, float, float]
 
 
 # ======================================================================
-# Funções auxiliares (não dependem da tela)
+# 2. MODELOS DE DADOS
 # ======================================================================
-def deslocar_ponto(lat, lon, distancia_m, azimute_deg, raio_terra=6378137.0):
-    """Anda 'distancia_m' metros a partir de (lat, lon) na direção 'azimute_deg' (0 = Norte, 90 = Leste)."""
-    lat_rad = math.radians(lat)
-    lon_rad = math.radians(lon)
-    azim_rad = math.radians(azimute_deg)
-    d_r = distancia_m / raio_terra
-    lat2_rad = math.asin(
-        math.sin(lat_rad) * math.cos(d_r) +
-        math.cos(lat_rad) * math.sin(d_r) * math.cos(azim_rad)
-    )
-    lon2_rad = lon_rad + math.atan2(
-        math.sin(azim_rad) * math.sin(d_r) * math.cos(lat_rad),
-        math.cos(d_r) - math.sin(lat_rad) * math.sin(lat2_rad)
-    )
-    return math.degrees(lat2_rad), math.degrees(lon2_rad)
+@dataclass(frozen=True)
+class Parametros:
+    """Tudo o que define um heliponto. Valida os dados ao ser criado."""
+    lat: float
+    lon: float
+    tlof_m: float
+    peso_kg: float
+    rumo_verdadeiro: float
+    nome: str
+    altitude_m: Optional[float] = None
+    altura_solo_m: float = 0.0
+    referencia_altura: str = REF_SOLO
+
+    def __post_init__(self) -> None:
+        if not -90.0 <= self.lat <= 90.0:
+            raise ValueError("a latitude deve estar entre -90 e 90.")
+        if not -180.0 <= self.lon <= 180.0:
+            raise ValueError("a longitude deve estar entre -180 e 180.")
+        if not TLOF_MIN_M <= self.tlof_m <= TLOF_MAX_M:
+            raise ValueError(f"o tamanho da TLOF deve estar entre {TLOF_MIN_M} e {TLOF_MAX_M} metros.")
+        if self.peso_kg <= 0:
+            raise ValueError("o peso máximo deve ser maior que zero.")
+        if not 0.0 <= self.rumo_verdadeiro <= 360.0:
+            raise ValueError("a direção de aproximação deve estar entre 0 e 360 graus.")
+        if self.altura_solo_m < 0:
+            raise ValueError("a altura em relação ao chão não pode ser negativa.")
+        if self.referencia_altura not in (REF_SOLO, REF_MSL):
+            raise ValueError("referência de altura desconhecida.")
+
+    @property
+    def rumo_magnetico(self) -> float:
+        return round((self.rumo_verdadeiro - DECLINACAO_MAGNETICA_GRAUS) % 360, 1)
+
+    @property
+    def lado_fato_m(self) -> float:
+        return self.tlof_m * FATOR_FATO
+
+    @property
+    def usa_altitude_absoluta(self) -> bool:
+        return self.referencia_altura == REF_MSL and self.altitude_m is not None
 
 
-def ler_coordenadas(texto):
-    """Lê 'lat, lon' como o Google Maps copia (ex.: -25.378215, -49.214915). Devolve (lat, lon) ou None."""
+@dataclass(frozen=True)
+class Arquivos:
+    """Arquivos gerados (ficam na memória) e informações para mostrar ao usuário."""
+    parametros: Parametros
+    pdf: bytes
+    kml: bytes
+    png: bytes
+    zip: bytes
+    nome_pdf: str
+    nome_kml: str
+    nome_zip: str
+    altitude_origem: str
+
+
+# ======================================================================
+# 3. UTILIDADES
+# ======================================================================
+def ler_coordenadas(texto: str) -> Optional[Tuple[float, float]]:
+    """Lê 'lat, lon' como o Google Maps copia (ex.: -25.378215, -49.214915). Devolve None se não entender."""
     if not texto:
         return None
     t = texto.replace("−", "-").replace("–", "-")
@@ -99,133 +177,134 @@ def ler_coordenadas(texto):
     return lat, lon
 
 
-def nome_direcao(graus):
+def nome_direcao(graus: float) -> str:
     pontos = ["Norte", "Nordeste", "Leste", "Sudeste", "Sul", "Sudoeste", "Oeste", "Noroeste"]
     return pontos[int(((graus % 360) + 22.5) // 45) % 8]
 
 
-def nome_arquivo_seguro(txt):
-    s = re.sub(r"[^\w\-]+", "_", (txt or "").strip(), flags=re.UNICODE).strip("_")
+def nome_arquivo_seguro(texto: str) -> str:
+    s = re.sub(r"[^\w\-]+", "_", (texto or "").strip(), flags=re.UNICODE).strip("_")
     return s or "Heliponto"
 
 
-def buscar_altitude(lat, lon):
-    """Altitude do terreno (m). Tenta duas fontes gratuitas; devolve None se não conseguir."""
+def buscar_altitude(lat: float, lon: float) -> Optional[float]:
+    """Altitude do terreno em metros. Tenta duas fontes gratuitas; devolve None se nenhuma responder."""
     try:
         r = requests.get("https://api.open-meteo.com/v1/elevation",
                          params={"latitude": f"{lat:.6f}", "longitude": f"{lon:.6f}"}, timeout=4)
-        v = r.json().get("elevation")
-        if v:
-            return float(v[0])
-    except Exception:
-        pass
+        valores = r.json().get("elevation")
+        if valores:
+            return float(valores[0])
+    except Exception as erro:
+        logger.warning("Altitude (open-meteo) indisponível: %s", erro)
     try:
         r = requests.get("https://api.open-elevation.com/api/v1/lookup",
                          params={"locations": f"{lat:.6f},{lon:.6f}"}, timeout=4)
         return float(r.json()["results"][0]["elevation"])
-    except Exception:
-        return None
+    except Exception as erro:
+        logger.warning("Altitude (open-elevation) indisponível: %s", erro)
+    return None
+
+
+def resolver_altitude(lat: float, lon: float, automatica: bool,
+                      manual: Optional[float]) -> Tuple[Optional[float], str]:
+    """Devolve (altitude, origem). A origem é um texto para mostrar ao usuário."""
+    if automatica:
+        alt = buscar_altitude(lat, lon)
+        return (alt, "buscada automaticamente") if alt is not None else (None, "não informada")
+    if manual is not None:
+        return float(manual), "digitada por você"
+    return None, "não informada"
 
 
 # ======================================================================
-# Motor: geometria, KML e planta em PDF
+# 4. GEOMETRIA
 # ======================================================================
-class AerosigmaEngine:
-    R = 6378137.0
+def deslocar_ponto(lat: float, lon: float, distancia_m: float, azimute_deg: float) -> Tuple[float, float]:
+    """Anda 'distancia_m' metros a partir de (lat, lon) na direção 'azimute_deg' (0 = Norte, 90 = Leste)."""
+    lat_rad, lon_rad = math.radians(lat), math.radians(lon)
+    azim_rad = math.radians(azimute_deg)
+    d_r = distancia_m / RAIO_TERRA_M
+    lat2 = math.asin(math.sin(lat_rad) * math.cos(d_r) +
+                     math.cos(lat_rad) * math.sin(d_r) * math.cos(azim_rad))
+    lon2 = lon_rad + math.atan2(math.sin(azim_rad) * math.sin(d_r) * math.cos(lat_rad),
+                                math.cos(d_r) - math.sin(lat_rad) * math.sin(lat2))
+    return math.degrees(lat2), math.degrees(lon2)
 
-    def __init__(self, lat, lon, alt_m, nome_projeto="Heliponto Aerosigma", peso_kg=5000,
-                 altura_solo_m=0.0, referencia_altura="solo"):
-        self.lat = lat
-        self.lon = lon
-        self.alt_m = alt_m                    # altitude do terreno em metros (pode ser None)
-        self.nome_projeto = nome_projeto
-        self.peso_kg = peso_kg
-        self.altura_solo_m = altura_solo_m    # altura do piso do heliponto em relação ao chão
-        self.referencia_altura = referencia_altura   # "solo" (relativo ao chão) ou "msl" (absoluta)
 
-    # ---------- direção magnética ----------
-    def calcular_declinacao_magnetica(self):
-        return -21.5  # estimativa WMM Brasil
+class Geometria:
+    """Pontos 3D (lat, lon, altura) do FATO, da TLOF e do cone de aproximação."""
 
-    def converter_rumo_verdadeiro_para_magnetico(self, rumo_verdadeiro):
-        decl = self.calcular_declinacao_magnetica()
-        return round((rumo_verdadeiro - decl) % 360, 1)
+    def __init__(self, p: Parametros) -> None:
+        self.p = p
 
-    def deslocar_ponto(self, lat, lon, distancia_m, azimute_deg):
-        return deslocar_ponto(lat, lon, distancia_m, azimute_deg, self.R)
+    # ---- altura e modo de altitude do KML ----
+    def _z(self, extra: float = 0.0) -> float:
+        base = self.p.altitude_m if self.p.usa_altitude_absoluta else 0.0
+        return base + self.p.altura_solo_m + extra
 
-    # ---------- altura para o KML ----------
-    def _z(self, extra=0.0):
-        base = self.alt_m if (self.referencia_altura == "msl" and self.alt_m is not None) else 0.0
-        return base + self.altura_solo_m + extra
-
-    def _modo_plano(self):
-        if self.referencia_altura == "msl" and self.alt_m is not None:
+    @property
+    def modo_plano(self) -> str:
+        if self.p.usa_altitude_absoluta:
             return "absolute"
-        return "relativeToGround" if self.altura_solo_m > 0 else "clampToGround"
+        return "relativeToGround" if self.p.altura_solo_m > 0 else "clampToGround"
 
-    def _modo_cone(self):
-        return "absolute" if (self.referencia_altura == "msl" and self.alt_m is not None) else "relativeToGround"
+    @property
+    def modo_cone(self) -> str:
+        return "absolute" if self.p.usa_altitude_absoluta else "relativeToGround"
 
-    # ---------- geometria ----------
-    def _quadrado(self, lado_m, extra_z):
+    # ---- figuras ----
+    def _quadrado(self, lado_m: float, extra_z: float) -> List[Ponto3D]:
         meio = lado_m / 2.0
+        cos_lat = math.cos(math.radians(self.p.lat))
         pontos = []
         for dx, dy in [(-meio, meio), (meio, meio), (meio, -meio), (-meio, -meio)]:
-            p_lat = self.lat + (dy / 111000.0)
-            p_lon = self.lon + (dx / (111000.0 * math.cos(math.radians(self.lat))))
-            pontos.append((p_lat, p_lon, self._z(extra_z)))
+            pontos.append((self.p.lat + dy / METROS_POR_GRAU,
+                           self.p.lon + dx / (METROS_POR_GRAU * cos_lat),
+                           self._z(extra_z)))
         pontos.append(pontos[0])
         return pontos
 
-    def gerar_fato_tlof_personalizada(self, tamanho_tlof_m):
-        return self._quadrado(tamanho_tlof_m * 1.25, 0.0)
+    def fato(self) -> List[Ponto3D]:
+        return self._quadrado(self.p.lado_fato_m, 0.0)
 
-    def gerar_geometria_tlof_e_marcas(self, tamanho_tlof_m):
-        return self._quadrado(tamanho_tlof_m, 0.1)
+    def tlof(self) -> List[Ponto3D]:
+        return self._quadrado(self.p.tlof_m, 0.1)
 
-    def gerar_cone_aproximacao_3d(self, azimute_rampa_deg, comprimento_m=1200, inclinacao_rampa=8.0, abertura_deg=15):
-        passos = 10
-        delta_dist = comprimento_m / passos
-        poligonos_cone = []
-        for i in range(passos):
-            d1 = i * delta_dist
-            d2 = (i + 1) * delta_dist
-            alt1 = self._z(d1 / inclinacao_rampa)
-            alt2 = self._z(d2 / inclinacao_rampa)
-            largura1 = 15.0 + (d1 * math.tan(math.radians(abertura_deg)))
-            largura2 = 15.0 + (d2 * math.tan(math.radians(abertura_deg)))
+    def cone(self) -> List[List[Ponto3D]]:
+        p = self.p
+        passo = CONE_COMPRIMENTO_M / CONE_SECOES
+        tan_abertura = math.tan(math.radians(CONE_ABERTURA_GRAUS))
+        secoes: List[List[Ponto3D]] = []
+        for i in range(CONE_SECOES):
+            d1, d2 = i * passo, (i + 1) * passo
+            z1, z2 = self._z(d1 / CONE_INCLINACAO), self._z(d2 / CONE_INCLINACAO)
+            larg1 = CONE_LARGURA_INICIAL_M + d1 * tan_abertura
+            larg2 = CONE_LARGURA_INICIAL_M + d2 * tan_abertura
+            c1 = deslocar_ponto(p.lat, p.lon, d1, p.rumo_verdadeiro)
+            c2 = deslocar_ponto(p.lat, p.lon, d2, p.rumo_verdadeiro)
+            e1 = deslocar_ponto(c1[0], c1[1], larg1, p.rumo_verdadeiro - 90)
+            d1p = deslocar_ponto(c1[0], c1[1], larg1, p.rumo_verdadeiro + 90)
+            e2 = deslocar_ponto(c2[0], c2[1], larg2, p.rumo_verdadeiro - 90)
+            d2p = deslocar_ponto(c2[0], c2[1], larg2, p.rumo_verdadeiro + 90)
+            secoes.append([(e1[0], e1[1], z1), (d1p[0], d1p[1], z1),
+                           (d2p[0], d2p[1], z2), (e2[0], e2[1], z2), (e1[0], e1[1], z1)])
+        return secoes
 
-            c1_lat, c1_lon = self.deslocar_ponto(self.lat, self.lon, d1, azimute_rampa_deg)
-            c2_lat, c2_lon = self.deslocar_ponto(self.lat, self.lon, d2, azimute_rampa_deg)
-            e1_lat, e1_lon = self.deslocar_ponto(c1_lat, c1_lon, largura1, azimute_rampa_deg - 90)
-            d1_lat, d1_lon = self.deslocar_ponto(c1_lat, c1_lon, largura1, azimute_rampa_deg + 90)
-            e2_lat, e2_lon = self.deslocar_ponto(c2_lat, c2_lon, largura2, azimute_rampa_deg - 90)
-            d2_lat, d2_lon = self.deslocar_ponto(c2_lat, c2_lon, largura2, azimute_rampa_deg + 90)
 
-            poligonos_cone.append([
-                (e1_lat, e1_lon, alt1),
-                (d1_lat, d1_lon, alt1),
-                (d2_lat, d2_lon, alt2),
-                (e2_lat, e2_lon, alt2),
-                (e1_lat, e1_lon, alt1),
-            ])
-        return poligonos_cone
+# ======================================================================
+# 5. EXPORTAÇÃO: KML E PLANTA TÉCNICA
+# ======================================================================
+def gerar_kml(p: Parametros, geo: Geometria) -> str:
+    """Monta o KML para o Google Earth (centro, FATO, TLOF e as seções do cone)."""
+    def coords(pontos: List[Ponto3D]) -> str:
+        return "\n".join(f"              {x[1]:.8f},{x[0]:.8f},{x[2]:.2f}" for x in pontos)
 
-    # ---------- KML (Google Earth) ----------
-    def gerar_kml(self, pontos_fato, pontos_tlof, poligonos_cone, rumo_verdadeiro=0.0):
-        nome = xml_escape(self.nome_projeto)
-        modo_plano = self._modo_plano()
-        modo_cone = self._modo_cone()
-
-        def coords(pontos):
-            return "\n".join(f"              {p[1]:.8f},{p[0]:.8f},{p[2]:.2f}" for p in pontos)
-
-        def poligono(titulo, estilo, pontos, modo):
-            tess = "<tessellate>1</tessellate>\n        " if modo == "clampToGround" else ""
-            return f"""    <Placemark>
+    def poligono(titulo: str, estilo: str, pontos: List[Ponto3D], modo: str) -> str:
+        tess = "<tessellate>1</tessellate>\n        " if modo == "clampToGround" else ""
+        return f"""    <Placemark>
       <name>{titulo}</name>
-      {estilo}
+      <styleUrl>#{estilo}</styleUrl>
       <Polygon>
         {tess}<altitudeMode>{modo}</altitudeMode>
         <outerBoundaryIs>
@@ -239,17 +318,17 @@ class AerosigmaEngine:
     </Placemark>
 """
 
-        kml = f"""<?xml version="1.0" encoding="UTF-8"?>
+    kml = f"""<?xml version="1.0" encoding="UTF-8"?>
 <kml xmlns="http://www.opengis.net/kml/2.2">
   <Document>
-    <name>{nome}</name>
+    <name>{xml_escape(p.nome)}</name>
     <LookAt>
-      <longitude>{self.lon:.8f}</longitude>
-      <latitude>{self.lat:.8f}</latitude>
+      <longitude>{p.lon:.8f}</longitude>
+      <latitude>{p.lat:.8f}</latitude>
       <altitude>0</altitude>
-      <heading>{rumo_verdadeiro:.1f}</heading>
+      <heading>{p.rumo_verdadeiro:.1f}</heading>
       <tilt>55</tilt>
-      <range>220</range>
+      <range>{max(220.0, p.lado_fato_m * 8):.0f}</range>
       <altitudeMode>relativeToGround</altitudeMode>
     </LookAt>
     <Style id="estiloFato">
@@ -266,218 +345,182 @@ class AerosigmaEngine:
     </Style>
     <Placemark>
       <name>Centro do heliponto</name>
-      <description>Latitude {self.lat:.6f}, longitude {self.lon:.6f}</description>
+      <description>Latitude {p.lat:.6f}, longitude {p.lon:.6f}</description>
       <Point>
         <altitudeMode>clampToGround</altitudeMode>
-        <coordinates>{self.lon:.8f},{self.lat:.8f},0</coordinates>
+        <coordinates>{p.lon:.8f},{p.lat:.8f},0</coordinates>
       </Point>
     </Placemark>
 """
-        kml += poligono("Área de Segurança FATO", "<styleUrl>#estiloFato</styleUrl>", pontos_fato, modo_plano)
-        kml += poligono("TLOF - Heliponto", "<styleUrl>#estiloTlof</styleUrl>", pontos_tlof, modo_plano)
-        for idx, quad in enumerate(poligonos_cone):
-            kml += poligono(f"Cone de Aproximação - Seção {idx + 1}", "<styleUrl>#estiloCone</styleUrl>", quad, modo_cone)
-        kml += """  </Document>
-</kml>
-"""
-        return kml
-
-    # ---------- planta técnica ----------
-    def gerar_planta(self, tamanho_tlof_m, rumo_verdadeiro):
-        decl = self.calcular_declinacao_magnetica()
-        rumo_mag = self.converter_rumo_verdadeiro_para_magnetico(rumo_verdadeiro)
-
-        fig = Figure(figsize=(8.5, 11))
-        ax = fig.subplots()
-        ax.set_aspect('equal')
-        ax.set_xlim(-65, 65)
-        ax.set_ylim(-65, 65)
-
-        raios_gradiente = np.linspace(60, 15, 10)
-        for idx, r in enumerate(raios_gradiente):
-            alpha_val = 0.08 + (len(raios_gradiente) - idx) * 0.025
-            ax.add_patch(patches.Circle((0, 0), r, color='#2B6CB0', alpha=alpha_val, linewidth=0))
-
-        # Direção de aproximação: rumo (0 = Norte, sentido horário) convertido para o ângulo do gráfico
-        ang_centro = 90 - rumo_verdadeiro
-        rad_rumo = math.radians(ang_centro)
-        for i in range(6, 0, -1):
-            dist_faixa = i * 9.0
-            alfa_faixa = 0.06 + (i * 0.03)
-            ax.add_patch(patches.Wedge((0, 0), dist_faixa, ang_centro - 12, ang_centro + 12,
-                                       facecolor='#3182CE', alpha=alfa_faixa, edgecolor=None))
-
-        lado_fato = tamanho_tlof_m * 1.25
-        ax.add_patch(patches.Rectangle((-lado_fato / 2, -lado_fato / 2), lado_fato, lado_fato,
-                                       linewidth=2, edgecolor='#E53E3E', facecolor='#FED7D7', alpha=0.6,
-                                       linestyle='--', label='FATO de Segurança'))
-        ax.add_patch(patches.Rectangle((-tamanho_tlof_m / 2, -tamanho_tlof_m / 2), tamanho_tlof_m, tamanho_tlof_m,
-                                       linewidth=2.5, edgecolor='white', facecolor='#1A365D', alpha=0.98,
-                                       label=f'TLOF Principal ({tamanho_tlof_m:g}m)'))
-
-        def rot(x, y, ang_deg):
-            rad = math.radians(ang_deg)
-            c, s = math.cos(rad), math.sin(rad)
-            return x * c - y * s, x * s + y * c
-
-        # Triângulo tracejado orientador (rumo magnético)
-        r_tri = 5.0
-        pts_tri_base = []
-        for j in range(3):
-            ang = j * (2 * math.pi / 3) + math.pi / 2
-            pts_tri_base.append((r_tri * math.cos(ang), r_tri * math.sin(ang)))
-        pts_tri_base.append(pts_tri_base[0])
-        pts_tri = [rot(px, py, rumo_mag) for px, py in pts_tri_base]
-        for j in range(3):
-            ax.plot([pts_tri[j][0], pts_tri[j + 1][0]], [pts_tri[j][1], pts_tri[j + 1][1]],
-                    color='white', linewidth=2.0, linestyle=(0, (5, 5)))
-
-        # Letra H tracejada (rumo magnético)
-        hw, hh = 1.8, 3.0
-        h_seg_esq = [(-hw / 2, -hh / 2), (-hw / 2, hh / 2)]
-        h_seg_dir = [(hw / 2, -hh / 2), (hw / 2, hh / 2)]
-        h_seg_meio = [(-hw / 2, 0), (hw / 2, 0)]
-
-        def desenhar_segmento_tracejado(p1, p2, ang_deg):
-            x1, y1 = rot(p1[0], p1[1], ang_deg)
-            x2, y2 = rot(p2[0], p2[1], ang_deg)
-            passos = 6
-            for k in range(passos):
-                t1 = k / passos
-                t2 = min(1.0, (k + 0.6) / passos)
-                ax.plot([x1 + (x2 - x1) * t1, x1 + (x2 - x1) * t2],
-                        [y1 + (y2 - y1) * t1, y1 + (y2 - y1) * t2], color='white', linewidth=2.0)
-
-        for seg in (h_seg_esq, h_seg_dir, h_seg_meio):
-            desenhar_segmento_tracejado(seg[0], seg[1], rumo_mag)
-
-        # Peso máximo (rotacionado 180°)
-        ax.text(-5.0, -3.5, f"{self.peso_kg / 1000:.1f}t", color='white', fontsize=6.0, fontweight='bold',
-                ha='center', va='center', rotation=180,
-                bbox=dict(boxstyle="square,pad=0.15", facecolor="#2B6CB0", edgecolor="white"))
-
-        # Cota de tamanho (rotacionada 180°, borda superior direita)
-        ax.text(tamanho_tlof_m / 2 - 4.5, tamanho_tlof_m / 2 - 2.0, f"{int(tamanho_tlof_m)} m", color='white',
-                fontsize=9, fontweight='bold', ha='center', va='center', rotation=180,
-                bbox=dict(boxstyle="square,pad=0.2", facecolor="#1A365D", edgecolor="white"))
-
-        # Duas setas no canto superior esquerdo
-        ax.annotate('', xy=(-3.0, 5.0), xytext=(-3.0, 8.0), arrowprops=dict(arrowstyle="->", color="white", lw=2.5))
-        ax.annotate('', xy=(-6.5, 5.0), xytext=(-6.5, 2.0), arrowprops=dict(arrowstyle="->", color="white", lw=2.5))
-
-        # Biruta no canto inferior esquerdo, logo fora da TLOF
-        biruta_x, biruta_y = -12.5, -12.5
-        ax.plot([biruta_x, biruta_x], [biruta_y, biruta_y + 3.0], color='black', linewidth=1.5)
-        ax.add_patch(patches.Polygon([[biruta_x, biruta_y + 3.0], [biruta_x + 3.0, biruta_y + 2.2],
-                                      [biruta_x + 3.0, biruta_y + 0.8]], color='#DD6B20'))
-        ax.text(biruta_x + 1.5, biruta_y + 4.0, 'BIRUTA', fontsize=5, fontweight='bold', color='white', ha='center',
-                bbox=dict(boxstyle="square,pad=0.15", facecolor="#1A365D", edgecolor="white"))
-
-        rx = 52 * math.cos(rad_rumo)
-        ry = 52 * math.sin(rad_rumo)
-        ax.plot([0, rx], [0, ry], color='#2B6CB0', linestyle='-', linewidth=3,
-                label=f'Eixo Aprox: {rumo_verdadeiro:g}°V / {rumo_mag}°M')
-
-        ax.set_title(f"AEROSIGMA - PLANTA TÉCNICA DE HELIPONTO\nProjeto: {self.nome_projeto}",
-                     fontsize=12, fontweight='bold', pad=20)
-        ax.legend(loc='lower left', fontsize=8)
-        ax.grid(True, linestyle=':', alpha=0.6)
-
-        alt_txt = f"{self.alt_m:.1f} m (MSL)" if self.alt_m is not None else "não informada"
-        info_text = (
-            f" ESPECIFICAÇÕES TÉCNICAS DA INFRAESTRUTURA:\n"
-            f" -------------------------------------------------------------------\n"
-            f" Coordenadas do Centro : Lat {self.lat:.6f}° | Lon {self.lon:.6f}°\n"
-            f" Altitude de Referência  : {alt_txt}\n"
-            f" Peso Máx. da Aeronave (MTOW): {self.peso_kg:,.1f} kg\n"
-            f" Dimensão do Heliponto (TLOF): {tamanho_tlof_m:g} metros\n"
-            f" Declinação Magnética  : {decl}° W\n"
-            f" Orientação Rumo       : {rumo_verdadeiro:g}° (Verdadeiro) -> {rumo_mag}° (Magnético)\n"
-            f" Norma Reguladora      : RBAC 154 / ICA 63-19\n"
-        )
-        fig.text(0.12, 0.08, info_text, fontsize=9,
-                 bbox=dict(boxstyle="round,pad=0.5", facecolor="#EDF2F7", edgecolor="#CBD5E0"))
-
-        fig.tight_layout()
-        fig.subplots_adjust(bottom=0.31)
-        return fig
-
-    @staticmethod
-    def figura_para_pdf(fig):
-        buf = io.BytesIO()
-        with PdfPages(buf) as pdf:
-            pdf.savefig(fig)
-        return buf.getvalue()
-
-    @staticmethod
-    def figura_para_png(fig, dpi=110):
-        buf = io.BytesIO()
-        fig.savefig(buf, format="png", dpi=dpi)
-        return buf.getvalue()
+    kml += poligono("Área de Segurança FATO", "estiloFato", geo.fato(), geo.modo_plano)
+    kml += poligono("TLOF - Heliponto", "estiloTlof", geo.tlof(), geo.modo_plano)
+    for i, secao in enumerate(geo.cone(), start=1):
+        kml += poligono(f"Cone de Aproximação - Seção {i}", "estiloCone", secao, geo.modo_cone)
+    kml += "  </Document>\n</kml>\n"
+    return kml
 
 
-def gerar_arquivos(lat, lon, tlof, peso, rumo, nome, altura_solo, referencia, auto_alt, alt_manual):
-    """Gera PDF, KML e ZIP na memória (nada é gravado em disco) e devolve tudo num dicionário."""
-    alt, alt_origem = None, "não informada"
-    if auto_alt:
-        alt = buscar_altitude(lat, lon)
-        if alt is not None:
-            alt_origem = "buscada automaticamente"
-    elif alt_manual is not None:
-        alt, alt_origem = float(alt_manual), "digitada por você"
+def _rodar(x: float, y: float, ang_deg: float) -> Tuple[float, float]:
+    rad = math.radians(ang_deg)
+    c, s = math.cos(rad), math.sin(rad)
+    return x * c - y * s, x * s + y * c
 
-    modo = "msl" if (referencia == REF_MSL and alt is not None) else "solo"
-    engine = AerosigmaEngine(lat, lon, alt, nome_projeto=nome, peso_kg=peso,
-                             altura_solo_m=altura_solo, referencia_altura=modo)
-    fato = engine.gerar_fato_tlof_personalizada(tlof)
-    tlof_pts = engine.gerar_geometria_tlof_e_marcas(tlof)
-    cone = engine.gerar_cone_aproximacao_3d(azimute_rampa_deg=rumo)
 
-    kml = engine.gerar_kml(fato, tlof_pts, cone, rumo_verdadeiro=rumo).encode("utf-8")
-    fig = engine.gerar_planta(tlof, rumo)
-    pdf = engine.figura_para_pdf(fig)
-    png = engine.figura_para_png(fig)
+def desenhar_planta(p: Parametros) -> Figure:
+    """Planta técnica. As marcações (H, triângulo, cotas, setas) são proporcionais ao tamanho da TLOF."""
+    k = p.tlof_m / TLOF_REFERENCIA_DESENHO_M          # 1,0 para uma TLOF de 20 m
+    ang_centro = 90 - p.rumo_verdadeiro               # rumo (0 = Norte, horário) -> ângulo do gráfico
+    rad_rumo = math.radians(ang_centro)
 
-    base = nome_arquivo_seguro(nome)
+    fig = Figure(figsize=(8.5, 11))
+    ax = fig.subplots()
+    ax.set_aspect("equal")
+    ax.set_xlim(-65, 65)
+    ax.set_ylim(-65, 65)
+
+    # Fundo em degradê e faixas da direção de aproximação
+    raios = np.linspace(60, 15, 10)
+    for idx, r in enumerate(raios):
+        ax.add_patch(patches.Circle((0, 0), r, color="#2B6CB0", alpha=0.08 + (len(raios) - idx) * 0.025, linewidth=0))
+    for i in range(6, 0, -1):
+        ax.add_patch(patches.Wedge((0, 0), i * 9.0, ang_centro - 12, ang_centro + 12,
+                                   facecolor="#3182CE", alpha=0.06 + i * 0.03, edgecolor=None))
+
+    # FATO e TLOF
+    lado_fato = p.lado_fato_m
+    ax.add_patch(patches.Rectangle((-lado_fato / 2, -lado_fato / 2), lado_fato, lado_fato, linewidth=2,
+                                   edgecolor="#E53E3E", facecolor="#FED7D7", alpha=0.6, linestyle="--",
+                                   label="FATO de Segurança"))
+    ax.add_patch(patches.Rectangle((-p.tlof_m / 2, -p.tlof_m / 2), p.tlof_m, p.tlof_m, linewidth=2.5,
+                                   edgecolor="white", facecolor="#1A365D", alpha=0.98,
+                                   label=f"TLOF Principal ({p.tlof_m:g}m)"))
+
+    # Triângulo tracejado orientador (rumo magnético)
+    r_tri = 5.0 * k
+    base = [(r_tri * math.cos(j * 2 * math.pi / 3 + math.pi / 2), r_tri * math.sin(j * 2 * math.pi / 3 + math.pi / 2))
+            for j in range(3)]
+    base.append(base[0])
+    tri = [_rodar(x, y, p.rumo_magnetico) for x, y in base]
+    for j in range(3):
+        ax.plot([tri[j][0], tri[j + 1][0]], [tri[j][1], tri[j + 1][1]],
+                color="white", linewidth=2.0, linestyle=(0, (5, 5)))
+
+    # Letra H tracejada (rumo magnético)
+    hw, hh = 1.8 * k, 3.0 * k
+    for p1, p2 in [((-hw / 2, -hh / 2), (-hw / 2, hh / 2)),
+                   ((hw / 2, -hh / 2), (hw / 2, hh / 2)),
+                   ((-hw / 2, 0), (hw / 2, 0))]:
+        x1, y1 = _rodar(p1[0], p1[1], p.rumo_magnetico)
+        x2, y2 = _rodar(p2[0], p2[1], p.rumo_magnetico)
+        passos = 6
+        for n in range(passos):
+            t1, t2 = n / passos, min(1.0, (n + 0.6) / passos)
+            ax.plot([x1 + (x2 - x1) * t1, x1 + (x2 - x1) * t2],
+                    [y1 + (y2 - y1) * t1, y1 + (y2 - y1) * t2], color="white", linewidth=2.0)
+
+    # Peso máximo e cota de tamanho (rotacionados 180°)
+    ax.text(-5.0 * k, -3.5 * k, f"{p.peso_kg / 1000:.1f}t", color="white", fontsize=max(4.5, 6.0 * min(k, 1.0)),
+            fontweight="bold", ha="center", va="center", rotation=180,
+            bbox=dict(boxstyle="square,pad=0.15", facecolor="#2B6CB0", edgecolor="white"))
+    ax.text(p.tlof_m / 2 - 4.5 * k, p.tlof_m / 2 - 2.0 * k, f"{int(p.tlof_m)} m", color="white",
+            fontsize=max(6.0, 9.0 * min(k, 1.0)), fontweight="bold", ha="center", va="center", rotation=180,
+            bbox=dict(boxstyle="square,pad=0.2", facecolor="#1A365D", edgecolor="white"))
+
+    # Duas setas no canto superior esquerdo da TLOF
+    seta = dict(arrowstyle="->", color="white", lw=2.5)
+    ax.annotate("", xy=(-3.0 * k, 5.0 * k), xytext=(-3.0 * k, 8.0 * k), arrowprops=seta)
+    ax.annotate("", xy=(-6.5 * k, 5.0 * k), xytext=(-6.5 * k, 2.0 * k), arrowprops=seta)
+
+    # Biruta no canto inferior esquerdo do FATO (sempre fora da TLOF, qualquer que seja o tamanho)
+    bx = by = -lado_fato / 2
+    ax.plot([bx, bx], [by, by + 3.0], color="black", linewidth=1.5)
+    ax.add_patch(patches.Polygon([[bx, by + 3.0], [bx + 3.0, by + 2.2], [bx + 3.0, by + 0.8]], color="#DD6B20"))
+    # Rótulo: acima do mastro (posição original). Em TLOF pequena (< 20 m) vai abaixo, fora do FATO,
+    # para não cobrir a área de pouso.
+    rotulo_y = by + 4.0 if k >= 1 else by - 3.0
+    ax.text(bx + 1.5, rotulo_y, "BIRUTA", fontsize=5, fontweight="bold", color="white", ha="center",
+            bbox=dict(boxstyle="square,pad=0.15", facecolor="#1A365D", edgecolor="white"))
+
+    # Eixo de aproximação, título, legenda e quadro de especificações
+    ax.plot([0, 52 * math.cos(rad_rumo)], [0, 52 * math.sin(rad_rumo)], color="#2B6CB0", linestyle="-",
+            linewidth=3, label=f"Eixo Aprox: {p.rumo_verdadeiro:g}°V / {p.rumo_magnetico}°M")
+    ax.set_title(f"AEROSIGMA - PLANTA TÉCNICA DE HELIPONTO\nProjeto: {p.nome}", fontsize=12, fontweight="bold", pad=20)
+    ax.legend(loc="lower left", fontsize=8)
+    ax.grid(True, linestyle=":", alpha=0.6)
+
+    alt_txt = f"{p.altitude_m:.1f} m (MSL)" if p.altitude_m is not None else "não informada"
+    fig.text(0.12, 0.08,
+             f" ESPECIFICAÇÕES TÉCNICAS DA INFRAESTRUTURA:\n"
+             f" -------------------------------------------------------------------\n"
+             f" Coordenadas do Centro : Lat {p.lat:.6f}° | Lon {p.lon:.6f}°\n"
+             f" Altitude de Referência  : {alt_txt}\n"
+             f" Peso Máx. da Aeronave (MTOW): {p.peso_kg:,.1f} kg\n"
+             f" Dimensão do Heliponto (TLOF): {p.tlof_m:g} metros\n"
+             f" Declinação Magnética  : {DECLINACAO_MAGNETICA_GRAUS}° W\n"
+             f" Orientação Rumo       : {p.rumo_verdadeiro:g}° (Verdadeiro) -> {p.rumo_magnetico}° (Magnético)\n"
+             f" Norma Reguladora      : RBAC 154 / ICA 63-19\n",
+             fontsize=9, bbox=dict(boxstyle="round,pad=0.5", facecolor="#EDF2F7", edgecolor="#CBD5E0"))
+    fig.tight_layout()
+    fig.subplots_adjust(bottom=0.31)
+    return fig
+
+
+def figura_para_pdf(fig: Figure) -> bytes:
+    buf = io.BytesIO()
+    with PdfPages(buf) as pdf:
+        pdf.savefig(fig)
+    return buf.getvalue()
+
+
+def figura_para_png(fig: Figure, dpi: int = 110) -> bytes:
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=dpi)
+    return buf.getvalue()
+
+
+# ======================================================================
+# 6. SERVIÇO DE GERAÇÃO
+# ======================================================================
+def gerar_arquivos(p: Parametros, altitude_origem: str = "não informada") -> Arquivos:
+    """Gera PDF, KML, PNG de pré-visualização e ZIP, tudo na memória (nada é gravado em disco)."""
+    geo = Geometria(p)
+    kml = gerar_kml(p, geo).encode("utf-8")
+    fig = desenhar_planta(p)
+    pdf, png = figura_para_pdf(fig), figura_para_png(fig)
+
+    base = nome_arquivo_seguro(p.nome)
     nome_pdf, nome_kml, nome_zip = f"Planta_Tecnica_{base}.pdf", f"{base}.kml", f"{base}_completo.zip"
-    zbuf = io.BytesIO()
-    with zipfile.ZipFile(zbuf, "w", zipfile.ZIP_DEFLATED) as z:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr(nome_pdf, pdf)
         z.writestr(nome_kml, kml)
-
-    return {
-        "pdf": pdf, "kml": kml, "png": png, "zip": zbuf.getvalue(),
-        "nome_pdf": nome_pdf, "nome_kml": nome_kml, "nome_zip": nome_zip,
-        "nome": nome, "lat": lat, "lon": lon, "tlof": tlof, "peso": peso, "rumo": rumo,
-        "rumo_mag": engine.converter_rumo_verdadeiro_para_magnetico(rumo),
-        "altura_solo": altura_solo, "alt": alt, "alt_origem": alt_origem,
-        "modo": "absoluta (nível do mar)" if modo == "msl" else "acima do chão",
-    }
+    return Arquivos(parametros=p, pdf=pdf, kml=kml, png=png, zip=buf.getvalue(),
+                    nome_pdf=nome_pdf, nome_kml=nome_kml, nome_zip=nome_zip, altitude_origem=altitude_origem)
 
 
 # ======================================================================
-# Tela (Streamlit)
+# 7. INTERFACE (STREAMLIT)
 # ======================================================================
-def reiniciar():
+def reiniciar() -> None:
     (getattr(st, "rerun", None) or st.experimental_rerun)()
 
 
-def iniciar_estado():
+def iniciar_estado() -> None:
     padroes = {
         "lat": LAT_EXEMPLO, "lon": LON_EXEMPLO, "w_lat": LAT_EXEMPLO, "w_lon": LON_EXEMPLO,
         "w_alt": 0.0, "posicao_definida": False, "origem_posicao": "", "ultimo_gps": None,
         "precisao_gps": None, "ultimo_clique": None, "resultado": None,
     }
-    for k, v in padroes.items():
-        st.session_state.setdefault(k, v)
+    for chave, valor in padroes.items():
+        st.session_state.setdefault(chave, valor)
 
 
-def definir_posicao(lat, lon, origem=""):
+def definir_posicao(lat: float, lon: float, origem: str = "") -> None:
     """Pede para trocar a posição. É aplicada no início da próxima execução (antes de criar os campos)."""
     st.session_state["_pendente"] = {"lat": float(lat), "lon": float(lon), "origem": origem}
 
 
-def aplicar_pendencia():
+def aplicar_pendencia() -> None:
     p = st.session_state.pop("_pendente", None)
     if p:
         st.session_state.lat = st.session_state.w_lat = p["lat"]
@@ -486,24 +529,22 @@ def aplicar_pendencia():
         st.session_state.origem_posicao = p["origem"]
 
 
-def mover(azimute):
+def mover(azimute: float) -> None:
     """Ajuste fino: anda alguns metros na direção escolhida."""
     passo = float(st.session_state.get("passo_ajuste", 1))
     lat, lon = deslocar_ponto(st.session_state.lat, st.session_state.lon, passo, azimute)
     definir_posicao(lat, lon, "ajuste fino")
 
 
-def mostrar_imagem(img, **kw):
+def mostrar_imagem(img, **kw) -> None:
     try:
         st.image(img, use_container_width=True, **kw)
     except TypeError:
         st.image(img, use_column_width=True, **kw)
 
 
-MIMES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
-
-
-def achar_capa():
+# ---------------------------------------------------------------- capa e fundo
+def achar_capa() -> Optional[Path]:
     for nome in NOMES_CAPA:
         p = PASTA / nome
         if p.exists():
@@ -515,8 +556,8 @@ _cache = getattr(st, "cache_data", None) or (lambda **kw: (lambda f: f))
 
 
 @_cache(show_spinner=False)
-def fundo_base64(caminho, assinatura_arquivo):
-    """Foto desfocada e escurecida, em JPEG leve, para usar de fundo. Se der qualquer erro, usa a foto original."""
+def fundo_base64(caminho: str, assinatura_arquivo: tuple) -> Tuple[str, str]:
+    """Foto desfocada e escurecida, em JPEG leve, para usar de fundo. Se der erro, usa a foto original."""
     try:
         from PIL import Image, ImageEnhance, ImageFilter
         img = Image.open(caminho).convert("RGB")
@@ -532,7 +573,7 @@ def fundo_base64(caminho, assinatura_arquivo):
         return base64.b64encode(p.read_bytes()).decode(), MIMES.get(p.suffix.lower(), "image/png")
 
 
-def css_fundo(b64, mime):
+def css_fundo(b64: str, mime: str) -> str:
     return f"""<style>
 .stApp {{ background-image: url("data:{mime};base64,{b64}") !important; background-size: cover !important;
          background-position: center !important; background-attachment: fixed !important; }}
@@ -543,65 +584,59 @@ def css_fundo(b64, mime):
 </style>"""
 
 
-def aplicar_fundo():
+def aplicar_fundo() -> None:
     p = achar_capa()
     if FUNDO_COM_FOTO and p:
         b64, mime = fundo_base64(str(p), (p.stat().st_mtime_ns, p.stat().st_size))
         st.markdown(css_fundo(b64, mime), unsafe_allow_html=True)
 
 
-def mostrar_capa():
+def mostrar_capa() -> None:
     p = achar_capa() if CAPA_NO_TOPO else None
     if not p:
         return
-    mime = MIMES[p.suffix.lower()]
     b64 = base64.b64encode(p.read_bytes()).decode()
     st.markdown(
         f'<div style="text-align:center;margin-bottom:14px">'
-        f'<img src="data:{mime};base64,{b64}" '
+        f'<img src="data:{MIMES[p.suffix.lower()]};base64,{b64}" '
         f'style="width:100%;max-width:440px;border-radius:14px;box-shadow:0 4px 14px rgba(0,0,0,.25)"></div>',
         unsafe_allow_html=True)
 
 
-def mapa_confirmacao(lat, lon, tlof, rumo):
-    """Mapa de satélite com o heliponto desenhado no tamanho real, para conferir se caiu no lugar certo."""
-    eng = AerosigmaEngine(lat, lon, None)
-    fato = eng.gerar_fato_tlof_personalizada(tlof)
-    area = eng.gerar_geometria_tlof_e_marcas(tlof)
-    m = folium.Map(location=[lat, lon], zoom_start=20 if tlof <= 20 else 19, max_zoom=21, tiles=None, control_scale=True)
+# ---------------------------------------------------------------- mapa
+def mapa_confirmacao(lat: float, lon: float, tlof: float, rumo: float):
+    """Mapa de satélite com o heliponto no tamanho real, para conferir se caiu no lugar certo."""
+    geo = Geometria(Parametros(lat=lat, lon=lon, tlof_m=tlof, peso_kg=PESO_PADRAO_KG,
+                               rumo_verdadeiro=rumo, nome="Pré-visualização"))
+    m = folium.Map(location=[lat, lon], zoom_start=20 if tlof <= 20 else 19, max_zoom=21, tiles=None,
+                   control_scale=True)
     folium.TileLayer(
         tiles="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
         attr="Imagens: Esri, Maxar, Earthstar Geographics", name="Satélite", max_zoom=21, max_native_zoom=19,
     ).add_to(m)
-    folium.Polygon([(p[0], p[1]) for p in fato], color="#E53E3E", weight=2, dash_array="6",
-                   fill=True, fill_opacity=0.15, tooltip="Área de segurança (FATO)").add_to(m)
-    folium.Polygon([(p[0], p[1]) for p in area], color="white", weight=2, fill=True,
+    folium.Polygon([(x[0], x[1]) for x in geo.fato()], color="#E53E3E", weight=2, dash_array="6", fill=True,
+                   fill_opacity=0.15, tooltip="Área de segurança (FATO)").add_to(m)
+    folium.Polygon([(x[0], x[1]) for x in geo.tlof()], color="white", weight=2, fill=True,
                    fill_color="#1A365D", fill_opacity=0.75, tooltip="Área de pouso (TLOF)").add_to(m)
-    fim = deslocar_ponto(lat, lon, 60, rumo)
-    folium.PolyLine([(lat, lon), fim], color="#63B3ED", weight=4, tooltip="Direção de aproximação").add_to(m)
+    folium.PolyLine([(lat, lon), deslocar_ponto(lat, lon, 60, rumo)], color="#63B3ED", weight=4,
+                    tooltip="Direção de aproximação").add_to(m)
     folium.Marker([lat, lon], tooltip="Centro do heliponto").add_to(m)
     return m
 
 
-def chamar_st_folium(m, chave):
+def chamar_st_folium(m, chave: str):
     try:
         return st_folium(m, height=420, use_container_width=True, returned_objects=["last_clicked"], key=chave)
     except TypeError:
         return st_folium(m, height=420, width=700, returned_objects=["last_clicked"], key=chave)
 
 
-def main():
-    st.set_page_config(page_title="Aerosigma - Helipontos", page_icon="🚁", layout="centered",
-                       initial_sidebar_state="collapsed")
-    iniciar_estado()
-    aplicar_pendencia()
-
-    aplicar_fundo()
-    mostrar_capa()
+# ---------------------------------------------------------------- seções da página
+def secao_introducao() -> None:
     st.title("🚁 AEROSIGMA")
     st.subheader("Gerador de Heliponto")
-    st.write("Em poucos passos você recebe a **planta técnica (PDF)** e o **arquivo para o Google Earth (KML)** do seu heliponto.")
-
+    st.write("Em poucos passos você recebe a **planta técnica (PDF)** e o **arquivo para o Google Earth (KML)** "
+             "do seu heliponto.")
     with st.expander("ℹ️ Como usar (leva 1 minuto)"):
         st.markdown(
             "1. **Informe onde fica o heliponto** (GPS, Google Maps ou digitando).\n"
@@ -613,12 +648,13 @@ def main():
     with st.expander("📖 O que significam TLOF, FATO e MTOW?"):
         st.markdown(
             "- **TLOF**: a área de pouso e decolagem, onde o helicóptero toca o chão.\n"
-            "- **FATO**: a área de segurança em volta da TLOF (aqui, 25% maior que a TLOF).\n"
+            f"- **FATO**: a área de segurança em volta da TLOF (aqui, {round((FATOR_FATO - 1) * 100)}% maior que a TLOF).\n"
             "- **MTOW**: o peso máximo de decolagem do helicóptero, escrito no manual dele.\n"
             "- **Direção de aproximação**: de que lado fica o corredor livre de obstáculos para o helicóptero "
             "chegar e sair. 0° é Norte, 90° é Leste, 180° é Sul e 270° é Oeste.")
 
-    # ------------------------------------------------------------ 1) LOCAL
+
+def secao_local() -> Tuple[float, float]:
     st.header("1️⃣ Onde fica o heliponto?")
     aba_gps, aba_colar, aba_digitar = st.tabs(["📍 GPS do celular", "📋 Colar do Google Maps", "✍️ Digitar"])
 
@@ -672,29 +708,36 @@ def main():
     else:
         st.warning("⚠️ Esta é só uma posição de exemplo (Curitiba). Escolha uma das 3 opções acima "
                    "para informar o local real do heliponto.")
+    return lat, lon
 
-    # ------------------------------------------------------------ 2) TAMANHO E PESO
+
+def secao_tamanho_peso() -> Tuple[float, float, float]:
     st.header("2️⃣ Tamanho e peso")
-    escolha_peso = st.selectbox("Peso máximo do helicóptero (MTOW)", list(OPCOES_PESO), index=1,
-                                help="Está no manual do helicóptero. Na dúvida, use o maior que vai pousar aqui.")
-    peso = OPCOES_PESO[escolha_peso]
-    escolha_tam = st.selectbox("Tamanho da área de pouso (TLOF)", list(OPCOES_TAMANHO), index=1,
-                               help="Lado do quadrado onde o helicóptero pousa.")
-    tlof = OPCOES_TAMANHO[escolha_tam]
+    rotulo_peso = st.selectbox("Peso máximo do helicóptero (MTOW)", list(OPCOES_PESO), index=1, key="peso_rotulo",
+                               help="Está no manual do helicóptero. Na dúvida, use o maior que vai pousar aqui.")
+    tlof = float(st.selectbox("Tamanho da área de pouso (TLOF)", TAMANHOS_TLOF_M,
+                              index=TAMANHOS_TLOF_M.index(TLOF_PADRAO_M), key="tlof_m",
+                              format_func=lambda n: f"{n} metros",
+                              help=f"Lado do quadrado onde o helicóptero pousa ({TLOF_MIN_M} a {TLOF_MAX_M} metros)."))
     onde = st.radio("O heliponto fica...", ["No chão (térreo)", "Em cima de uma construção (laje, prédio)"], key="onde")
     altura_solo = 0.0
     if onde.startswith("Em cima"):
         altura_solo = float(st.number_input("Altura do piso do heliponto em relação ao chão (metros)",
                                             min_value=0.0, max_value=500.0, value=10.0, step=0.5, key="w_altura"))
+    return tlof, OPCOES_PESO[rotulo_peso], altura_solo
 
-    # ------------------------------------------------------------ 3) DIREÇÃO
+
+def secao_direcao(lat: float, lon: float) -> float:
     st.header("3️⃣ Direção de aproximação")
     rumo = float(st.slider("Direção (em graus)", 0, 359, 140, key="rumo_aprox",
                            help="0° = Norte, 90° = Leste, 180° = Sul, 270° = Oeste."))
-    rumo_mag = AerosigmaEngine(lat, lon, None).converter_rumo_verdadeiro_para_magnetico(rumo)
+    rumo_mag = Parametros(lat=lat, lon=lon, tlof_m=TLOF_PADRAO_M, peso_kg=PESO_PADRAO_KG,
+                          rumo_verdadeiro=rumo, nome="-").rumo_magnetico
     st.caption(f"Direção escolhida: **{rumo:.0f}° ({nome_direcao(rumo)})** — equivale a {rumo_mag}° no rumo magnético.")
+    return rumo
 
-    # ------------------------------------------------------------ 4) MAPA
+
+def secao_mapa(lat: float, lon: float, tlof: float, rumo: float) -> None:
     st.header("4️⃣ Confira no mapa")
     url_maps = (f"https://www.google.com/maps/@?api=1&map_action=map&center={lat:.6f},{lon:.6f}"
                 f"&zoom=20&basemap=satellite")
@@ -721,11 +764,10 @@ def main():
 
     st.markdown("**Ajuste fino** — o ponto não está exatamente no centro? Mova:")
     st.select_slider("Quantos metros por toque", options=[0.5, 1, 2, 5, 10], value=1, key="passo_ajuste")
-    c1, c2, c3, c4 = st.columns(4)
-    c1.button("⬆️ Norte", on_click=mover, args=(0,), use_container_width=True, key="mv_n")
-    c2.button("⬇️ Sul", on_click=mover, args=(180,), use_container_width=True, key="mv_s")
-    c3.button("⬅️ Oeste", on_click=mover, args=(270,), use_container_width=True, key="mv_o")
-    c4.button("➡️ Leste", on_click=mover, args=(90,), use_container_width=True, key="mv_l")
+    colunas = st.columns(4)
+    for col, rotulo, azimute, chave in zip(colunas, ["⬆️ Norte", "⬇️ Sul", "⬅️ Oeste", "➡️ Leste"],
+                                           [0, 180, 270, 90], ["mv_n", "mv_s", "mv_o", "mv_l"]):
+        col.button(rotulo, on_click=mover, args=(azimute,), use_container_width=True, key=chave)
 
     with st.expander("❓ O heliponto saiu no lugar errado (por exemplo, na rua)?"):
         st.markdown(
@@ -735,7 +777,9 @@ def main():
             "- Se o heliponto fica **em cima de uma construção**, marque isso no passo 2 e informe a altura. "
             "Assim o desenho aparece na altura certa no Google Earth.")
 
-    # ------------------------------------------------------------ 5) GERAR
+
+def secao_gerar(lat: float, lon: float, tlof: float, peso: float, rumo: float, altura_solo: float) -> tuple:
+    """Opções avançadas + botão de gerar. Devolve a 'assinatura' das configurações atuais."""
     st.header("5️⃣ Gerar os arquivos")
     with st.expander("⚙️ Opções avançadas (normalmente não precisa mexer)"):
         nome_proj = st.text_input("Nome do projeto", value="", key="nome_projeto",
@@ -746,48 +790,84 @@ def main():
             alt_manual = float(st.number_input("Altitude do terreno (metros acima do nível do mar)",
                                                key="w_alt", format="%.1f", step=1.0))
         referencia = st.selectbox("Como medir a altura no Google Earth", [REF_SOLO, REF_MSL], key="ref_altura",
+                                  format_func=ROTULO_REFERENCIA.get,
                                   help="'Acima do chão' acompanha o terreno do Google Earth e evita o desenho flutuando "
                                        "ou afundado. Use 'absoluta' só se o projeto exigir altitude em relação ao nível do mar.")
     nome_final = (nome_proj or "").strip() or f"Heliponto {tlof:g}m - {peso / 1000:g}t"
-    assinatura = (round(lat, 6), round(lon, 6), tlof, peso, rumo, altura_solo, referencia, nome_final, auto_alt, alt_manual)
+    assinatura = (round(lat, 6), round(lon, 6), tlof, peso, rumo, altura_solo, referencia, nome_final,
+                  auto_alt, alt_manual)
 
     if st.button("🚀 Gerar planta e arquivo do Google Earth", type="primary", use_container_width=True, key="btn_gerar"):
-        with st.spinner("Gerando os arquivos..."):
-            resultado = gerar_arquivos(lat, lon, tlof, peso, rumo, nome_final, altura_solo, referencia, auto_alt, alt_manual)
-        resultado["assinatura"] = assinatura
-        st.session_state.resultado = resultado   # fica guardado: baixar não apaga nada
-
-    # ------------------------------------------------------------ 6) BAIXAR
-    res = st.session_state.resultado
-    if res:
-        st.header("6️⃣ Baixe seus arquivos")
-        if res["assinatura"] != assinatura:
-            st.warning("Você mudou alguma configuração depois de gerar. Os arquivos abaixo são da versão anterior: "
-                       "toque em **Gerar** de novo para atualizar.")
+        try:
+            with st.spinner("Gerando os arquivos..."):
+                altitude, origem = resolver_altitude(lat, lon, auto_alt, alt_manual)
+                params = Parametros(lat=lat, lon=lon, tlof_m=tlof, peso_kg=peso, rumo_verdadeiro=rumo,
+                                    nome=nome_final, altitude_m=altitude, altura_solo_m=altura_solo,
+                                    referencia_altura=referencia)
+                arquivos = gerar_arquivos(params, origem)
+        except ValueError as erro:
+            st.error(f"Confira os dados: {erro}")
+        except Exception:
+            logger.exception("Falha ao gerar os arquivos")
+            st.error("Não foi possível gerar os arquivos agora. Tente de novo; se continuar, avise a Aerosigma.")
         else:
-            st.success("✅ Pronto! Baixe os arquivos abaixo. Você pode baixar quantas vezes quiser.")
-        mostrar_imagem(res["png"], caption="Pré-visualização da planta")
-        st.download_button("📄 Baixar a planta (PDF)", res["pdf"], file_name=res["nome_pdf"],
-                           mime="application/pdf", key="dl_pdf", use_container_width=True)
-        st.download_button("🌍 Baixar para o Google Earth (KML)", res["kml"], file_name=res["nome_kml"],
-                           mime="application/vnd.google-earth.kml+xml", key="dl_kml", use_container_width=True)
-        st.download_button("📦 Baixar tudo de uma vez (ZIP)", res["zip"], file_name=res["nome_zip"],
-                           mime="application/zip", key="dl_zip", use_container_width=True)
+            st.session_state.resultado = {"arquivos": arquivos, "assinatura": assinatura, "auto_alt": auto_alt}
+    return assinatura
 
-        alt_txt = f"{res['alt']:.1f} m ({res['alt_origem']})" if res["alt"] is not None else "não informada"
-        st.caption(f"Projeto: {res['nome']} • Local: {res['lat']:.6f}, {res['lon']:.6f} • TLOF {res['tlof']:g} m • "
-                   f"{res['peso'] / 1000:g} t • Aproximação {res['rumo']:.0f}° ({res['rumo_mag']}° magnético) • "
-                   f"Altura no Google Earth: {res['modo']}"
-                   + (f", piso a {res['altura_solo']:g} m do chão" if res["altura_solo"] > 0 else "")
-                   + f" • Altitude do terreno: {alt_txt}")
-        if res["alt"] is None and auto_alt:
-            st.info("Não consegui buscar a altitude do terreno (sem internet?). A planta mostra 'não informada'. "
-                    "Se precisar dela, desmarque a busca automática em Opções avançadas e digite o valor.")
-        with st.expander("🌍 Como abrir no Google Earth?"):
-            st.markdown(
-                "- **No computador:** acesse earth.google.com, abra o menu ☰, vá em **Projetos** e importe o arquivo KML.\n"
-                "- **No celular:** toque no arquivo baixado e escolha **Abrir com Google Earth**.\n"
-                "- O Google Earth já abre aproximado no heliponto.")
+
+def secao_download(assinatura: tuple) -> None:
+    res = st.session_state.resultado
+    if not res:
+        return
+    arq: Arquivos = res["arquivos"]
+    p = arq.parametros
+    st.header("6️⃣ Baixe seus arquivos")
+    if res["assinatura"] != assinatura:
+        st.warning("Você mudou alguma configuração depois de gerar. Os arquivos abaixo são da versão anterior: "
+                   "toque em **Gerar** de novo para atualizar.")
+    else:
+        st.success("✅ Pronto! Baixe os arquivos abaixo. Você pode baixar quantas vezes quiser.")
+    mostrar_imagem(arq.png, caption="Pré-visualização da planta")
+    st.download_button("📄 Baixar a planta (PDF)", arq.pdf, file_name=arq.nome_pdf, mime="application/pdf",
+                       key="dl_pdf", use_container_width=True)
+    st.download_button("🌍 Baixar para o Google Earth (KML)", arq.kml, file_name=arq.nome_kml,
+                       mime="application/vnd.google-earth.kml+xml", key="dl_kml", use_container_width=True)
+    st.download_button("📦 Baixar tudo de uma vez (ZIP)", arq.zip, file_name=arq.nome_zip, mime="application/zip",
+                       key="dl_zip", use_container_width=True)
+
+    alt_txt = f"{p.altitude_m:.1f} m ({arq.altitude_origem})" if p.altitude_m is not None else "não informada"
+    modo = "absoluta (nível do mar)" if p.usa_altitude_absoluta else "acima do chão"
+    st.caption(f"Projeto: {p.nome} • Local: {p.lat:.6f}, {p.lon:.6f} • TLOF {p.tlof_m:g} m • {p.peso_kg / 1000:g} t • "
+               f"Aproximação {p.rumo_verdadeiro:.0f}° ({p.rumo_magnetico}° magnético) • Altura no Google Earth: {modo}"
+               + (f", piso a {p.altura_solo_m:g} m do chão" if p.altura_solo_m > 0 else "")
+               + f" • Altitude do terreno: {alt_txt}")
+    if p.altitude_m is None and res.get("auto_alt"):
+        st.info("Não consegui buscar a altitude do terreno (sem internet?). A planta mostra 'não informada'. "
+                "Se precisar dela, desmarque a busca automática em Opções avançadas e digite o valor.")
+    with st.expander("🌍 Como abrir no Google Earth?"):
+        st.markdown(
+            "- **No computador:** acesse earth.google.com, abra o menu ☰, vá em **Projetos** e importe o arquivo KML.\n"
+            "- **No celular:** toque no arquivo baixado e escolha **Abrir com Google Earth**.\n"
+            "- O Google Earth já abre aproximado no heliponto.")
+
+
+def main() -> None:
+    st.set_page_config(page_title="Aerosigma - Helipontos", page_icon="🚁", layout="centered",
+                       initial_sidebar_state="collapsed")
+    iniciar_estado()
+    aplicar_pendencia()
+    aplicar_fundo()
+    mostrar_capa()
+
+    secao_introducao()
+    lat, lon = secao_local()
+    tlof, peso, altura_solo = secao_tamanho_peso()
+    rumo = secao_direcao(lat, lon)
+    secao_mapa(lat, lon, tlof, rumo)
+    assinatura = secao_gerar(lat, lon, tlof, peso, rumo, altura_solo)
+    secao_download(assinatura)
+    st.divider()
+    st.caption(f"AEROSIGMA Web • versão {VERSAO}")
 
 
 if __name__ == "__main__":
